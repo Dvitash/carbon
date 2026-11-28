@@ -37,6 +37,9 @@ pub(crate) struct CapturePrecommitAttestation {
 	pub previous_projected: Snapshot,
 	pub mapped_refs: HashSet<rbx_dom_weak::types::Ref>,
 	pub project_generation: String,
+	/// The serve session whose loaded place data the commit must not overwrite
+	/// once it is stale (see `stale_capture`).
+	pub session_token: Option<String>,
 }
 
 impl CapturePrecommitAttestation {
@@ -50,7 +53,19 @@ impl CapturePrecommitAttestation {
 			)? == self.project_generation,
 			"filesystem mapping realization changed during Capture Manifest; retry after project source settles"
 		);
+		if let Some(token) = &self.session_token {
+			crate::stale_capture::ensure_current(&self.project_path, token)?;
+		}
 		Ok(())
+	}
+
+	/// The capture's place data is now on disk, and Studio holds it.
+	fn committed(&self) {
+		if let Some(token) = &self.session_token {
+			if let Err(error) = crate::stale_capture::record_captured(&self.project_path, token) {
+				log::warn!("Could not record the captured place data for the stale-place check: {error:#}");
+			}
+		}
 	}
 }
 
@@ -178,6 +193,7 @@ impl ArtifactProcessor {
 									}
 								};
 								phase.store(crate::core::CAPTURE_COMMITTED, Ordering::Release);
+								attestation.committed();
 								*tree = projected_tree;
 								store.install_projected_receipt(&receipt);
 								drop(cleanup);

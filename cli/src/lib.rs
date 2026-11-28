@@ -24,6 +24,7 @@ pub mod server;
 pub mod sessions;
 pub mod source;
 mod source_wire;
+pub(crate) mod stale_capture;
 pub mod studio;
 pub(crate) mod studio_desktop;
 pub(crate) mod studio_plugin;

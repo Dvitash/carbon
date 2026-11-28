@@ -382,6 +382,11 @@ impl Serve {
 			cleanup_paths.clean();
 			return Err(error);
 		}
+		if let Err(error) = crate::stale_capture::record_loaded(&project_path, &session_token) {
+			crate::carbon_warn!(
+				"Could not record the place data Studio loads; captures skip the stale-place check: {error:#}"
+			);
+		}
 		crate::carbon_info!("Building managed place from {}", project_path.to_string().bold());
 		let report = match build_managed_place(&project_path, &build_path, &contract) {
 			Ok(report) => report,
@@ -649,6 +654,9 @@ impl Serve {
 							);
 							reload_control.fail_reload(false);
 							return false;
+						}
+						if let Err(error) = crate::stale_capture::record_loaded(&reload_project, &reload_session) {
+							crate::carbon_warn!("Could not record the reloaded place data; captures skip the stale-place check: {error:#}");
 						}
 						let next_core =
 							match prepare_served_core(

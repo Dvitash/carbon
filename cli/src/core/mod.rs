@@ -1144,6 +1144,23 @@ fn load_manifest_capture_canonical(manifest_path: &Path) -> Result<snapshot::Sna
 	artifact_store::load_tree(manifest_path)?.tree.into_snapshot()
 }
 
+/// The error for a capture refused as stale, naming where the place it would
+/// have written is kept.
+fn keep_stale_capture(project_path: &Path, session_token: &str, place: &Path, error: anyhow::Error) -> anyhow::Error {
+	if !crate::stale_capture::is_stale(&error) {
+		return error;
+	}
+	match crate::stale_capture::back_up(project_path, session_token, place) {
+		Ok(backup) => anyhow::anyhow!(
+			"{error:#}. Nothing was captured; Studio's newest save is kept at {}",
+			backup.display()
+		),
+		Err(backup_error) => {
+			anyhow::anyhow!("{error:#}. Nothing was captured, and keeping Studio's save failed: {backup_error:#}")
+		}
+	}
+}
+
 fn recovery_matches_studio_generation(
 	freshness: crate::recovery::RecoveryFreshness,
 	recovery_generation: Option<&str>,
@@ -1723,7 +1740,13 @@ impl Core {
 		match capture_result {
 			Ok(message) => Ok(message),
 			Err(error) => {
-				if self.is_studio_disconnected_error(&error) && self.has_valid_manifest_fallback() {
+				if matches!(trigger, CaptureTrigger::Shutdown) && crate::stale_capture::is_stale(&error) {
+					// The refused capture's place is backed up; ending Studio loses
+					// nothing, and a restart is what the session needs.
+					let message = format!("{error:#}");
+					crate::carbon_warn!("{message}");
+					Ok(message)
+				} else if self.is_studio_disconnected_error(&error) && self.has_valid_manifest_fallback() {
 					let message = format!(
 						"Studio is disconnected; retained valid manifest {}",
 						self.manifest_path.display()
@@ -2217,6 +2240,14 @@ impl Core {
 			request_id,
 			&format!("{capture_label} arrived; validating {}", capture_path.display()),
 		)?;
+		if let Err(error) = crate::stale_capture::ensure_current(&policy.project_path, session_token) {
+			return Err(keep_stale_capture(
+				&policy.project_path,
+				session_token,
+				&capture_path,
+				error,
+			));
+		}
 
 		self.update_manifest_capture_message(request_id, "Waiting for project source to settle")?;
 		let project_sync_started = Instant::now();
@@ -2277,8 +2308,10 @@ impl Core {
 					previous_projected,
 					mapped_refs: policy.mapped_refs.clone(),
 					project_generation: project_realization_generation,
+					session_token: Some(session_token.clone()),
 				},
 			)
+			.map_err(|error| keep_stale_capture(&policy.project_path, session_token, &capture_path, error))
 			.context("failed to commit the captured manifest")?;
 		let contract = self
 			.encode_current_managed_hierarchy()

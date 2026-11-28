@@ -4730,12 +4730,9 @@ pub(crate) fn decode_captured_place(
 	})
 }
 
-fn decode_project_captured_place(
-	input: &Path,
-	project_name: &str,
-	canonical: &Snapshot,
-	mapped_roots: &[Ref],
-) -> Result<Tree> {
+/// Decode a manually saved place, with the serve session token its Workspace
+/// carries when a managed serve built it.
+fn read_captured_place(input: &Path) -> Result<(Snapshot, Option<String>)> {
 	ensure!(
 		input
 			.extension()
@@ -4747,11 +4744,27 @@ fn decode_project_captured_place(
 		.strict(true)
 		.deserialize(BufReader::new(file))
 		.with_context(|| format!("failed to decode manually saved place {}", input.display()))?;
-	let mut snapshot = dom_snapshot(&dom, dom.root_ref())?;
+	let snapshot = dom_snapshot(&dom, dom.root_ref())?;
 	ensure!(
 		snapshot.class.as_str() == "DataModel",
 		"manual capture input is not a place"
 	);
+	let session = snapshot
+		.children
+		.iter()
+		.find(|child| child.class.as_str() == "Workspace")
+		.and_then(|workspace| workspace.properties.get(&Ustr::from("Attributes")))
+		.and_then(|value| decode_recovery_attributes(value.clone()).ok())
+		.and_then(|attributes| recovery_attribute_string(&attributes, "__StudioWorktree_Session"));
+	Ok((snapshot, session))
+}
+
+fn decode_project_captured_place(
+	mut snapshot: Snapshot,
+	project_name: &str,
+	canonical: &Snapshot,
+	mapped_roots: &[Ref],
+) -> Result<Tree> {
 	let _ = normalize_recovery_identities_for_scope(&mut snapshot, project_name, None, canonical.id)?;
 	sanitize_recovery_runtime_state(&mut snapshot, canonical);
 	retain_canonical_absence_of_serializer_defaults(&mut snapshot, canonical);
@@ -4816,6 +4829,10 @@ pub fn capture_saved_place(project_path: &Path, input: &Path, cancelled: &dyn Fn
 		crate::recovery::is_recovery_place(input),
 		"manual capture requires a binary .rbxl place"
 	);
+	let (captured, session) = read_captured_place(input)?;
+	if let Some(token) = &session {
+		crate::stale_capture::ensure_current(project_path, token)?;
+	}
 
 	let materialized = materialize_for_capture(project_path).context("failed to materialize capture target")?;
 	let temporary_composite = materialized.directory.clone();
@@ -4833,7 +4850,7 @@ pub fn capture_saved_place(project_path: &Path, input: &Path, cancelled: &dyn Fn
 			.generation()
 			.to_owned();
 		ensure!(!cancelled(), "manual Capture Manifest was cancelled before validation");
-		let recovered = decode_project_captured_place(input, &materialized.name, &canonical, &policy.mapped_roots)?;
+		let recovered = decode_project_captured_place(captured, &materialized.name, &canonical, &policy.mapped_roots)?;
 		let metadata = artifact_store::validated_artifact_receipt(&policy.composite_manifest)?
 			.metadata()
 			.clone();
@@ -4871,6 +4888,11 @@ pub fn capture_saved_place(project_path: &Path, input: &Path, cancelled: &dyn Fn
 		Ok(CaptureReport { generation })
 	})();
 	let _ = crate::composite::remove(&temporary_composite);
+	if let (Ok(_), Some(token)) = (&result, &session) {
+		if let Err(error) = crate::stale_capture::record_captured(project_path, token) {
+			log::warn!("Could not record the captured place data for the stale-place check: {error:#}");
+		}
+	}
 	result
 }
 

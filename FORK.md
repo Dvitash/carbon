@@ -25,6 +25,17 @@ next to the binary (see "Build and install").
    `source_wire::tests` (`restores_technology_studio_changed_on_load`,
    `builds_voxel_after_compatibility_sunset_migration`, `restores_compatibility_without_completed_migration`).
 2. `FORK.md` (this file).
+3. `Refuse captures from a Studio holding older place data` (`cli/src/stale_capture.rs`; hooks in
+   `cli/src/cli/serve.rs`, `cli/src/core/mod.rs`, `cli/src/core/processor/artifact.rs` and `capture_saved_place`
+   in `cli/src/project.rs`). A serve ignores changes to `*.carbon.data`, so after a `git merge` brought another
+   branch's place change into a worktree, the serve's next automatic capture wrote Studio's older place back over
+   it (2026-11-28, build-a-drill-machine). The serve now records a BLAKE3 digest of the data directory per session
+   in `~/.carbon/loaded-place-data/<session token>.json` when it builds the place and after each capture it
+   commits. Every capture (automatic, reload, stop, and `carbon capture` of a place whose Workspace carries the
+   session token) is refused while the data on disk matches none of that session's digests, with "Studio holds
+   a place older than the worktree's place data (changed by <commit>)". The serve keeps the refused save as
+   `~/.carbon/stale-captures/<worktree>-<session>.rbxl`, and a stop still ends the session after that.
+   `CARBON_ALLOW_STALE_CAPTURE=1` skips the check. Tests: `stale_capture::tests`.
 
 ## Fixed upstream; why the fork moved past v26.10.101210
 
