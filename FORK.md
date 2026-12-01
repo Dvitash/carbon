@@ -36,6 +36,12 @@ next to the binary (see "Build and install").
    a place older than the worktree's place data (changed by <commit>)". The serve keeps the refused save as
    `~/.carbon/stale-captures/<worktree>-<session>.rbxl`, and a stop still ends the session after that.
    `CARBON_ALLOW_STALE_CAPTURE=1` skips the check. Tests: `stale_capture::tests`.
+4. `Read the managed Studio attestation timeout from CARBON_STUDIO_ATTESTATION_TIMEOUT_SECS` (`cli/src/cli/serve.rs`).
+   Upstream gives a managed Studio a fixed 120 s to attest through the Carbon plugin. On a loaded Spark (load
+   average ~110, 2026-12-01) Studio under Wine was still loading plugins at 109 s, so every launch timed out and
+   was killed. The variable overrides the timeout in whole seconds (a bad value fails `carbon serve` at start);
+   unset keeps 120 s. The Spark `carbon` wrapper sets the default. Test:
+   `attestation_timeout_reads_the_override_and_rejects_bad_values`.
 
 ## Fixed upstream; why the fork moved past v26.10.101210
 

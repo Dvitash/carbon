@@ -29,6 +29,19 @@ use crate::{
 const SERVE_HOST: &str = "127.0.0.1";
 const QUALIFICATION_STUDIO_NAME: &str = "CARBON_QUALIFICATION_STUDIO_NAME";
 const MANAGED_STUDIO_ATTESTATION_TIMEOUT: Duration = Duration::from_secs(120);
+const ATTESTATION_TIMEOUT_ENV: &str = "CARBON_STUDIO_ATTESTATION_TIMEOUT_SECS";
+
+/// How long a managed Studio may take to attest through the Carbon plugin. A slow or loaded host (Studio
+/// under Wine still loading plugins at two minutes) sets `CARBON_STUDIO_ATTESTATION_TIMEOUT_SECS`.
+fn managed_studio_attestation_timeout(value: Option<&str>) -> Result<Duration> {
+	let Some(value) = value else {
+		return Ok(MANAGED_STUDIO_ATTESTATION_TIMEOUT);
+	};
+	match value.trim().parse::<u64>() {
+		Ok(seconds) if seconds > 0 => Ok(Duration::from_secs(seconds)),
+		_ => anyhow::bail!("{ATTESTATION_TIMEOUT_ENV} must be a positive whole number of seconds, not {value:?}"),
+	}
+}
 
 #[cfg(unix)]
 fn desired_open_file_limit(_soft: u64, hard: u64) -> u64 {
@@ -346,6 +359,8 @@ pub struct Serve {
 impl Serve {
 	pub fn main(self) -> Result<()> {
 		raise_open_file_limit().context("Carbon serve cannot guarantee Capture Manifest capacity")?;
+		let attestation_timeout =
+			managed_studio_attestation_timeout(std::env::var(ATTESTATION_TIMEOUT_ENV).ok().as_deref())?;
 		let project_path = source::resolve(self.source.unwrap_or_default())?;
 		let worktree_identity = sessions::detect_worktree_identity(&project_path)?;
 		let worktree = worktree_identity.as_ref().map(|identity| identity.root.clone());
@@ -492,25 +507,23 @@ impl Serve {
 		let worker_final_instance_id = Arc::clone(&final_instance_id);
 		let readiness_control = control_sender.clone();
 		let readiness_worker = thread::spawn(move || {
-			let subscribed_instance_id = match await_plugin_attestation(
-				&ready_receiver,
-				&worker_stopping,
-				MANAGED_STUDIO_ATTESTATION_TIMEOUT,
-				|| ready_studio.stop(),
-			) {
-				Ok(PluginAttestation::Connected(instance_id)) => instance_id,
-				Ok(PluginAttestation::Stopped) => return,
-				Err(error) => {
-					let message = format!(
-						"Studio launch {} could not establish Carbon plugin attestation: {error:#}",
-						ready_studio.launch_id()
-					);
-					*worker_failure.lock() = Some(message.clone());
-					crate::carbon_error!("{message}");
-					let _ = readiness_control.try_send(server::ServeControl::Abort);
-					return;
-				}
-			};
+			let subscribed_instance_id =
+				match await_plugin_attestation(&ready_receiver, &worker_stopping, attestation_timeout, || {
+					ready_studio.stop()
+				}) {
+					Ok(PluginAttestation::Connected(instance_id)) => instance_id,
+					Ok(PluginAttestation::Stopped) => return,
+					Err(error) => {
+						let message = format!(
+							"Studio launch {} could not establish Carbon plugin attestation: {error:#}",
+							ready_studio.launch_id()
+						);
+						*worker_failure.lock() = Some(message.clone());
+						crate::carbon_error!("{message}");
+						let _ = readiness_control.try_send(server::ServeControl::Abort);
+						return;
+					}
+				};
 			if worker_stopping.load(Ordering::Acquire) {
 				return;
 			}
@@ -969,6 +982,24 @@ mod tests {
 
 		assert_eq!(*events.borrow(), ["capture", "close"]);
 		assert!(format!("{error:#}").contains("synthetic recovery failure"));
+	}
+
+	#[test]
+	fn attestation_timeout_reads_the_override_and_rejects_bad_values() {
+		assert_eq!(
+			managed_studio_attestation_timeout(None).unwrap(),
+			MANAGED_STUDIO_ATTESTATION_TIMEOUT
+		);
+		assert_eq!(
+			managed_studio_attestation_timeout(Some("300")).unwrap(),
+			Duration::from_secs(300)
+		);
+		for bad in ["0", "", "2m", "-5"] {
+			assert!(
+				managed_studio_attestation_timeout(Some(bad)).is_err(),
+				"{bad:?} was accepted"
+			);
+		}
 	}
 
 	#[test]
